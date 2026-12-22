@@ -1,5 +1,6 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
+#include "gguf.h"
 #ifdef _WIN32
 #  define NOMINMAX
 #  include <windows.h>
@@ -81,6 +82,7 @@ struct rpc_server_params {
     bool                     use_cache   = false;
     int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
     std::vector<std::string> devices;
+    std::string              model_path;
 };
 
 static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
@@ -92,6 +94,7 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "  -H, --host HOST                  host to bind to (default: %s)\n", params.host.c_str());
     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
+    fprintf(stderr, "  -m, --model FILE                 GGUF model file on this machine (default: none)\n");
     fprintf(stderr, "\n");
 }
 
@@ -139,6 +142,11 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params & 
             }
         } else if (arg == "-c" || arg == "--cache") {
             params.use_cache = true;
+        } else if (arg == "-m" || arg == "--model") {
+            if (++i >= argc) {
+                return false;
+            }
+            params.model_path = argv[i];
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argc, argv, params);
             exit(0);
@@ -194,6 +202,34 @@ static std::vector<ggml_backend_dev_t> get_devices(const rpc_server_params & par
     return devices;
 }
 
+// open the model file, check that it is complete and print how many weights it has
+static bool check_model_file(const std::string & path) {
+    gguf_init_params gguf_params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * gguf = gguf_init_from_file(path.c_str(), gguf_params);
+    if (!gguf) {
+        fprintf(stderr, "error: failed to open model file '%s'\n", path.c_str());
+        return false;
+    }
+
+    const int64_t n_tensors = gguf_get_n_tensors(gguf);
+    size_t data_end = gguf_get_data_offset(gguf);
+    for (int64_t i = 0; i < n_tensors; i++) {
+        data_end = std::max(data_end, gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, i) + gguf_get_tensor_size(gguf, i));
+    }
+    gguf_free(gguf);
+
+    std::error_code ec;
+    const auto file_size = std::filesystem::file_size(path, ec);
+    if (ec || file_size < data_end) {
+        fprintf(stderr, "error: model file '%s' is incomplete\n", path.c_str());
+        return false;
+    }
+
+    printf("found %lld weights in '%s'\n", (long long) n_tensors, path.c_str());
+    fflush(stdout);
+    return true;
+}
+
 int main(int argc, char * argv[]) {
     std::setlocale(LC_NUMERIC, "C");
 
@@ -202,6 +238,10 @@ int main(int argc, char * argv[]) {
     rpc_server_params params;
     if (!rpc_server_params_parse(argc, argv, params)) {
         fprintf(stderr, "Invalid parameters\n");
+        return 1;
+    }
+
+    if (!params.model_path.empty() && !check_model_file(params.model_path)) {
         return 1;
     }
 
