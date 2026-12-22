@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
 #include "transport.h"
 #include "log.h"
 
@@ -81,6 +82,7 @@ enum rpc_cmd {
     RPC_CMD_COMM_FREE,
     RPC_CMD_SUPPORTS_OP_BATCH,
     RPC_CMD_SUPPORTS_OP,
+    RPC_CMD_LOAD_TENSOR,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -114,6 +116,7 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
         case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
         case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
+        case RPC_CMD_LOAD_TENSOR:       return "LOAD_TENSOR";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -170,6 +173,10 @@ struct rpc_msg_supports_op_rsp {
 };
 
 struct rpc_msg_init_tensor_req {
+    rpc_tensor tensor;
+};
+
+struct rpc_msg_load_tensor_req {
     rpc_tensor tensor;
 };
 
@@ -323,6 +330,7 @@ RPC_MSG_TYPES(RPC_CMD_BUFFER_GET_BASE,   rpc_msg_buffer_get_base_req,   rpc_msg_
 RPC_MSG_TYPES(RPC_CMD_FREE_BUFFER,       rpc_msg_free_buffer_req,       void);
 RPC_MSG_TYPES(RPC_CMD_BUFFER_CLEAR,      rpc_msg_buffer_clear_req,      void);
 RPC_MSG_TYPES(RPC_CMD_INIT_TENSOR,       rpc_msg_init_tensor_req,       void);
+RPC_MSG_TYPES(RPC_CMD_LOAD_TENSOR,       rpc_msg_load_tensor_req,       void);
 RPC_MSG_TYPES(RPC_CMD_MEMSET_TENSOR,     rpc_msg_memset_tensor_req,     void);
 RPC_MSG_TYPES(RPC_CMD_SET_TENSOR_HASH,   rpc_msg_set_tensor_hash_req,   rpc_msg_set_tensor_hash_rsp);
 RPC_MSG_TYPES(RPC_CMD_GET_TENSOR,        rpc_msg_get_tensor_req,        std::vector<uint8_t>);
@@ -1062,6 +1070,17 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
 }
 
+bool ggml_backend_rpc_load_tensor(ggml_tensor * tensor) {
+    static const bool enabled = std::getenv("GGML_RPC_LOCAL_LOAD") != nullptr;
+    if (!enabled || tensor->buffer == nullptr || !ggml_backend_buffer_is_rpc(tensor->buffer)) {
+        return false;
+    }
+    ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)tensor->buffer->context;
+    LOG_DBG2("[%s] tensor: %s\n", __func__, rpc_log_format_tensor(tensor).c_str());
+    ctx->dispatcher->call<RPC_CMD_LOAD_TENSOR>({ serialize_tensor(tensor) });
+    return true;
+}
+
 static void ggml_backend_rpc_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
@@ -1615,6 +1634,20 @@ static bool rpc_check_node(const ggml_tensor * node) {
     return true;
 }
 
+// the server's own copy of the model, see ggml_backend_rpc_server_set_model
+struct rpc_model_file {
+    gguf_context_ptr gguf;
+    std::ifstream    file;
+};
+
+static rpc_model_file g_model_file;
+
+bool ggml_backend_rpc_server_set_model(const char * path) {
+    g_model_file.gguf.reset(gguf_init_from_file(path, { /*.no_alloc =*/ true, /*.ctx =*/ nullptr }));
+    g_model_file.file = std::ifstream(fs::u8path(path), std::ios::binary);
+    return g_model_file.gguf != nullptr && g_model_file.file.is_open();
+}
+
 class rpc_server {
 public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
@@ -1651,6 +1684,7 @@ public:
     bool comm_allreduce(const rpc_msg_comm_allreduce_req & request);
     bool comm_free(const rpc_msg_comm_free_req & request);
     bool init_tensor(const rpc_msg_init_tensor_req & request);
+    bool load_tensor(const rpc_msg_load_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
     bool supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response);
     bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
@@ -2136,6 +2170,55 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
             return false;
         }
         ggml_backend_tensor_set(tensor, set_tensor_buf.data(), offset + done, n);
+        done += n;
+    }
+    return true;
+}
+
+// read a whole weight from the server's own model file, found by name
+bool rpc_server::load_tensor(const rpc_msg_load_tensor_req & request) {
+    sync_all_backends();
+    ggml_tensor * tensor = deserialize_tensor(request_ctx(), &request.tensor);
+    if (tensor == nullptr) {
+        LOG_ERROR("[%s] invalid tensor\n", __func__);
+        return false;
+    }
+    const size_t size = ggml_nbytes(tensor);
+    if (!rpc_check_region(__func__, tensor, 0, size)) {
+        return false;
+    }
+    const gguf_context * gguf = g_model_file.gguf.get();
+    if (gguf == nullptr) {
+        LOG_ERROR("[%s] cannot load '%s': no model file, start the server with -m\n", __func__, tensor->name);
+        return false;
+    }
+    const int64_t id = gguf_find_tensor(gguf, tensor->name);
+    if (id < 0) {
+        LOG_ERROR("[%s] weight '%s' is not in the model file\n", __func__, tensor->name);
+        return false;
+    }
+    // the shape is not compared because the client may reshape a weight
+    if (gguf_get_tensor_type(gguf, id) != tensor->type || gguf_get_tensor_size(gguf, id) != size) {
+        LOG_ERROR("[%s] weight '%s' does not match the model file: expected %s, %zu bytes, found %s, %zu bytes\n", __func__,
+                tensor->name, ggml_type_name(tensor->type), size,
+                ggml_type_name(gguf_get_tensor_type(gguf, id)), gguf_get_tensor_size(gguf, id));
+        return false;
+    }
+
+    std::ifstream & file = g_model_file.file;
+    file.clear();
+    file.seekg(gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, id));
+    const size_t chunk_size = 16*1024*1024;
+    if (set_tensor_buf.size() < std::min(size, chunk_size)) {
+        set_tensor_buf.resize(std::min(size, chunk_size));
+    }
+    for (size_t done = 0; done < size; ) {
+        const size_t n = std::min(size - done, chunk_size);
+        if (!file.read((char *) set_tensor_buf.data(), n)) {
+            LOG_ERROR("[%s] failed to read weight '%s' from the model file\n", __func__, tensor->name);
+            return false;
+        }
+        ggml_backend_tensor_set(tensor, set_tensor_buf.data(), done, n);
         done += n;
     }
     return true;
@@ -2861,6 +2944,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 case RPC_CMD_FREE_BUFFER:       ok = rpc_serve<RPC_CMD_FREE_BUFFER>      (sock, server, &rpc_server::free_buffer);       break;
                 case RPC_CMD_BUFFER_CLEAR:      ok = rpc_serve<RPC_CMD_BUFFER_CLEAR>     (sock, server, &rpc_server::buffer_clear);      break;
                 case RPC_CMD_INIT_TENSOR:       ok = rpc_serve<RPC_CMD_INIT_TENSOR>      (sock, server, &rpc_server::init_tensor);       break;
+                case RPC_CMD_LOAD_TENSOR:       ok = rpc_serve<RPC_CMD_LOAD_TENSOR>      (sock, server, &rpc_server::load_tensor);       break;
                 case RPC_CMD_MEMSET_TENSOR:     ok = rpc_serve<RPC_CMD_MEMSET_TENSOR>    (sock, server, &rpc_server::memset_tensor);     break;
                 case RPC_CMD_SET_TENSOR_HASH:   ok = rpc_serve<RPC_CMD_SET_TENSOR_HASH>  (sock, server, &rpc_server::set_tensor_hash);   break;
                 case RPC_CMD_GET_TENSOR:        ok = rpc_serve<RPC_CMD_GET_TENSOR>       (sock, server, &rpc_server::get_tensor);        break;
@@ -3291,6 +3375,12 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_server_set_model") == 0) {
+        return (void *)ggml_backend_rpc_server_set_model;
+    }
+    if (std::strcmp(name, "ggml_backend_rpc_load_tensor") == 0) {
+        return (void *)ggml_backend_rpc_load_tensor;
     }
     if (std::strcmp(name, "ggml_backend_dev_graph_preprocess") == 0) {
         return (void *)ggml_backend_rpc_device_graph_preprocess;

@@ -287,6 +287,14 @@ int main(int argc, char * argv[]) {
         return 1;
     }
 
+    if (!params.model_path.empty()) {
+        auto set_model_fn = (decltype(ggml_backend_rpc_server_set_model)*) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_server_set_model");
+        if (!set_model_fn || !set_model_fn(params.model_path.c_str())) {
+            fprintf(stderr, "error: failed to use model file '%s'\n", params.model_path.c_str());
+            return 1;
+        }
+    }
+
     start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data());
     return 0;
 }

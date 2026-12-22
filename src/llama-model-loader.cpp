@@ -1868,6 +1868,12 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+
+    // with GGML_RPC_LOCAL_LOAD set, RPC servers load their weights from their own model file
+    ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+    auto * rpc_load_tensor = rpc_reg ? (bool (*)(ggml_tensor *)) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_load_tensor") : nullptr;
+    size_t n_rpc_loaded = 0;
+
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1882,6 +1888,12 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (rpc_load_tensor && rpc_load_tensor(cur)) {
+            size_done += n_size;
+            n_rpc_loaded++;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
@@ -2018,6 +2030,10 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+    }
+
+    if (n_rpc_loaded > 0) {
+        LLAMA_LOG_INFO("%s: asked an RPC server to load %zu weights from its own model file\n", __func__, n_rpc_loaded);
     }
 
     // free temporary resources used for async uploads

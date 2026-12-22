@@ -32,6 +32,13 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
         size_t n_devices,
         ggml_backend_dev_t * devices);
 
+// server: set the local GGUF file that RPC_CMD_LOAD_TENSOR reads from, call before starting the server
+GGML_BACKEND_API bool ggml_backend_rpc_server_set_model(const char * path);
+
+// client: ask the server to load a weight from its own model file instead of sending the data
+// returns false if the tensor is not on an RPC server or GGML_RPC_LOCAL_LOAD is not set
+GGML_BACKEND_API bool ggml_backend_rpc_load_tensor(struct ggml_tensor * tensor);
+
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
 
